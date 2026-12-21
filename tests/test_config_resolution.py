@@ -220,6 +220,7 @@ class TestConfigValidator(unittest.TestCase):
     def test_valid_project_config_passes(self):
         config = _load_project_config()
         warnings, errors = validate_config(config)
+        self.assertEqual(warnings, [], f"Project config.yaml has validation warnings: {warnings}")
         self.assertEqual(errors, [], f"Project config.yaml has validation errors: {errors}")
 
     def test_out_of_range_detection_confidence(self):
@@ -291,6 +292,101 @@ class TestMatchAppConfig(unittest.TestCase):
     def test_case_insensitive_match(self):
         result = self.match("GOOGLE CHROME", "CHROME.EXE", self.apps)
         self.assertEqual(result, "browser")
+
+
+# ── Two-hand swipe & desktop context tests ───────────────────────────────────
+
+try:
+    from main import TwoHandSwipeTracker, _classify_context
+    _MAIN_IMPORTABLE = True
+except ImportError:
+    _MAIN_IMPORTABLE = False
+
+
+class TestDesktopIntentRule(unittest.TestCase):
+    """desktop context routes two_hand_swipe to virtual_desktop_switch."""
+
+    def test_desktop_two_hand_swipe_switches_virtual_desktop(self):
+        intent = classify("two_hand_swipe", "desktop")
+        self.assertEqual(intent.name, "virtual_desktop_switch")
+
+
+@unittest.skipUnless(_MAIN_IMPORTABLE, "main.py optional runtime dependencies not installed")
+class TestDesktopAndContextRouting(unittest.TestCase):
+    """_classify_context() separates desktop from normal folders and browsers."""
+
+    def test_desktop_program_manager_context(self):
+        self.assertEqual(_classify_context("desktop", "Program Manager", "explorer.exe"), "desktop")
+
+    def test_desktop_explorer_empty_title_context(self):
+        self.assertEqual(_classify_context(None, "", "explorer.exe"), "desktop")
+
+    def test_explorer_folder_stays_default(self):
+        self.assertEqual(_classify_context(None, "Downloads", "explorer.exe"), "default")
+
+
+@unittest.skipUnless(_MAIN_IMPORTABLE, "main.py optional runtime dependencies not installed")
+class TestTwoHandSwipeTracker(unittest.TestCase):
+    """Sliding-window two-hand swipe detection across realistic multi-frame speeds."""
+
+    def test_horizontal_right_swipe_across_multiple_frames(self):
+        tracker = TwoHandSwipeTracker(horiz_threshold=0.09, vert_threshold=0.09, window_seconds=0.45)
+        result = None
+        for i in range(5):
+            t = 10.0 + i * 0.07  # ~14 FPS
+            result = tracker.update(t, (0.60 + i * 0.03, 0.50), (0.30 + i * 0.03, 0.50))
+        self.assertEqual(result, "right")
+
+    def test_horizontal_left_swipe_across_multiple_frames(self):
+        tracker = TwoHandSwipeTracker(horiz_threshold=0.09, vert_threshold=0.09, window_seconds=0.45)
+        result = None
+        for i in range(5):
+            t = 10.0 + i * 0.07
+            result = tracker.update(t, (0.60 - i * 0.03, 0.50), (0.30 - i * 0.03, 0.50))
+        self.assertEqual(result, "left")
+
+    def test_vertical_up_and_down_swipes(self):
+        tracker = TwoHandSwipeTracker(horiz_threshold=0.09, vert_threshold=0.09, window_seconds=0.45)
+        up_result = None
+        for i in range(5):
+            up_result = tracker.update(1.0 + i * 0.07, (0.60, 0.60 - i * 0.03), (0.30, 0.60 - i * 0.03))
+        self.assertEqual(up_result, "up")
+
+        down_result = None
+        for i in range(5):
+            down_result = tracker.update(2.0 + i * 0.07, (0.60, 0.40 + i * 0.03), (0.30, 0.40 + i * 0.03))
+        self.assertEqual(down_result, "down")
+
+    def test_slow_drift_outside_window_does_not_fire(self):
+        tracker = TwoHandSwipeTracker(horiz_threshold=0.09, vert_threshold=0.09, window_seconds=0.45)
+        results = []
+        for i in range(10):
+            results.append(tracker.update(i * 0.25, (0.50 + i * 0.015, 0.50), (0.20 + i * 0.015, 0.50)))
+        self.assertTrue(all(r is None for r in results))
+
+    def test_opposite_hand_motion_does_not_fire(self):
+        tracker = TwoHandSwipeTracker(horiz_threshold=0.09, vert_threshold=0.09, window_seconds=0.45)
+        results = []
+        for i in range(5):
+            results.append(tracker.update(i * 0.07, (0.60 + i * 0.03, 0.50), (0.30 - i * 0.03, 0.50)))
+        self.assertTrue(all(r is None for r in results))
+
+    def test_clears_history_after_trigger_no_double_fire(self):
+        tracker = TwoHandSwipeTracker(horiz_threshold=0.09, vert_threshold=0.09, window_seconds=0.45)
+        res = None
+        for i in range(4):
+            res = tracker.update(i * 0.07, (0.50 + i * 0.04, 0.50), (0.20 + i * 0.04, 0.50))
+        self.assertEqual(res, "right")
+        # Next small follow-through frame must not immediately trigger again.
+        self.assertIsNone(tracker.update(0.35, (0.64, 0.50), (0.34, 0.50)))
+
+    def test_axis_dominance_prevents_cross_trigger(self):
+        tracker = TwoHandSwipeTracker(horiz_threshold=0.09, vert_threshold=0.09, window_seconds=0.45)
+        results = []
+        # Diagonal movement (equal X and Y displacement) should not fire either axis.
+        for i in range(5):
+            results.append(tracker.update(i * 0.07, (0.50 + i * 0.03, 0.50 + i * 0.03), (0.20 + i * 0.03, 0.50 + i * 0.03)))
+        self.assertTrue(all(r is None for r in results))
 
 
 if __name__ == "__main__":

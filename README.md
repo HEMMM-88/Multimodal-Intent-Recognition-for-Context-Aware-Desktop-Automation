@@ -52,15 +52,32 @@ The same gesture does different things depending on the active window:
 
 | Context | Gesture | Action |
 |---|---|---|
-| **browser** | `two_hand_swipe` (both open_palm, sideways) | Switch tabs |
-| **browser** | `pointing_up` swipe (pinch mode) | Back / Forward |
+| **browser** | `two_hand_swipe` (both open_palm, sideways) | Switch tabs (`Ctrl+Tab` / `Ctrl+Shift+Tab`) |
+| **desktop** | `two_hand_swipe` (both open_palm, sideways) | Switch virtual desktops (`Ctrl+Win+Left/Right`) |
+| **default** | `two_hand_swipe` (both open_palm, sideways) | Switch windows (`Alt+Tab` / `Alt+Shift+Tab`) |
 | **video_player** | `open_palm` horizontal | Seek forward / back |
+| **video_player** | `two_finger_tap` | Play / Pause (`Space`) |
 | **video_player** | `three_fingers_up` | Volume step |
 | **code_editor** | `two_hand_swipe` | Switch editor tabs |
 | **document_editor** | `open_palm` horizontal | Page up / down |
 | **terminal** | `two_finger_tap` | Paste (right-click) |
 
 All mappings live in `config.yaml` — no code changes needed.
+
+---
+
+## Voice Dictation (Mouth-Pinch Push-to-Talk)
+
+Click into any text box (browser, chat, editor, Notepad, etc.), then **hold a thumb + index finger pinch near your mouth** to activate the microphone:
+
+- **Hold pinch near mouth** → mic records (`Mic: LISTENING...`, red ring around mouth) and cursor/gestures pause so your text box stays focused.
+- **Release pinch** → local **faster-whisper** (`tiny.en`, persistent warm mic stream, fast NumPy silence trim) transcribes speech in the background (`Mic: TRANSCRIBING...`), cleans it with lightweight NLP (strips fillers like `um`/`uh`, converts spoken punctuation like `comma`, `question mark`, `new line`, capitalizes sentences), and pastes it straight into the focused text box (preserving your clipboard).
+- **Inline search / submit (no need to switch back to gestures):**
+  - `"weather tomorrow and search"` / `"cats click search"` / `"search for python tutorials"` → types the query and presses `Enter` immediately.
+  - `"on my way and send"` / `"hello and press enter"` → types the message and submits it.
+- **Standalone voice commands:** `"search"` / `"click search"` / `"go"`, `"send message"` / `"press enter"`, `"clear box"`, `"backspace"` / `"delete that"`, `"undo that"`, `"select all"`, `"copy that"`, `"paste that"`.
+
+All thresholds and model options (`model_size: "tiny.en"`, `cpu_threads: 6`, `mouth_proximity_ratio: 1.6`, etc.) live under `settings.voice` in `config.yaml`.
 
 ---
 
@@ -148,8 +165,10 @@ settings:
   control:
     primary_hand: "Right"
     two_hand_enabled: true
-    modifier_entry_seconds: 0.20    # hold time before modifier hand activates
-    two_hand_settle_frames: 4       # frames both hands must be visible before swipe detects
+    modifier_entry_seconds: 0.20        # hold time before modifier hand activates
+    modifier_lost_grace_seconds: 0.15   # tolerate brief single-frame dropouts
+    two_hand_settle_frames: 4           # frames both hands must be visible before swipe detects
+    two_hand_swipe_window_seconds: 0.45 # sliding window for multi-frame swipe detection
     gesture_confidence_threshold: 0.38
 
   mouse_control:
@@ -213,12 +232,16 @@ python install_startup.py remove     # Remove from startup
 python -m unittest discover -s tests -v
 ```
 
-40 tests covering:
-- Intent classifier defaults and all context overrides
+66 tests covering:
+- Intent classifier defaults and all context overrides (including `desktop`)
 - `load_rules_from_config()` with valid and malformed inputs
 - Combo rule resolution
 - Config schema validation (range checks, type checks, unknown context warnings)
 - `match_app_config()` window title matching
+- `_classify_context()` desktop vs browser vs folder routing
+- `TwoHandSwipeTracker` multi-frame sliding-window swipe detection and disambiguation
+- `MouthTracker` and `evaluate_mouth_pinch()` proximity + caching
+- `VoiceNLPProcessor` filler stripping, spoken punctuation, and voice commands
 
 ---
 
@@ -227,6 +250,8 @@ python -m unittest discover -s tests -v
 ```
 ├── main.py                  Capture loop, state machines, HUD overlay
 ├── gesture_detector.py      MediaPipe landmarks → gesture label + confidence
+├── mouth_detector.py        MediaPipe FaceMesh mouth tracking + pinch-near-mouth trigger
+├── voice_input.py           Push-to-talk audio, faster-whisper STT, NLP, text injection
 ├── intent_classifier.py     (gesture, context) → Intent rule table
 ├── action_executor.py       Intent.action → OS action
 ├── app_detector.py          Foreground window → app context
@@ -239,7 +264,8 @@ python -m unittest discover -s tests -v
 ├── logs/                    Gesture event CSVs (created on first run)
 ├── screenshots/             Screenshots (created on first use)
 └── tests/
-    ├── test_config_resolution.py   Intent + validation + app-detector tests
+    ├── test_config_resolution.py   Intent + validation + app-detector + 2H swipe tests
+    ├── test_voice_and_mouth.py     Mouth-pinch + voice NLP tests
     └── test_module_names.py        Module existence smoke tests
 ```
 
@@ -262,5 +288,6 @@ python -m unittest discover -s tests -v
 
 ## Contributors
 
-- AbhishekRathod1
-- HEMANTH REDDY (HEMMM-88)
+- M. Sai Thanishq (23211A7273)
+- T. Hemanth Reddy (23211A72B6)
+- P. Tony Tanishq (23211A7297)

@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 # ── Valid context bucket names (must match intent_classifier.RULES keys) ──────
 VALID_CONTEXTS = frozenset({
-    "default", "browser", "video_player", "code_editor", "document_editor", "terminal"
+    "default", "browser", "video_player", "code_editor", "document_editor", "terminal", "desktop"
 })
 
 # ── Valid gesture names (from gesture_detector) ───────────────────────────────
@@ -52,8 +52,22 @@ _FLOAT_RULES: list[tuple[str, float, float, bool]] = [
     ("settings.control.scroll_mode_inactivity_seconds",0.1,  10.0, False),
     ("settings.control.scroll_motion_threshold",       0.001,0.20, False),
     ("settings.control.modifier_entry_seconds",        0.0,  2.0,  False),
+    ("settings.control.modifier_lost_grace_seconds",   0.0,  1.0,  False),
     ("settings.control.two_hand_swipe_threshold",      0.01, 0.50, False),
+    ("settings.control.two_hand_swipe_window_seconds", 0.10, 2.0,  False),
     ("settings.control.two_hand_swipe_debounce_seconds",0.1, 5.0,  False),
+    ("settings.control.two_hand_swipe_vertical_threshold", 0.01, 0.50, False),
+    ("settings.control.two_hand_swipe_vertical_debounce_seconds", 0.1, 5.0, False),
+    ("settings.voice.mouth_pinch_ratio",               0.20, 1.0,  False),
+    ("settings.voice.mouth_proximity_ratio",           0.50, 5.0,  False),
+    ("settings.voice.mouth_cache_seconds",             0.20, 10.0, False),
+    ("settings.voice.mouth_pinch_hold_seconds",        0.0,  2.0,  False),
+    ("settings.voice.mouth_pinch_release_grace_seconds", 0.05, 2.0, False),
+    ("settings.voice.voice_retrigger_cooldown_seconds", 0.0, 5.0,  False),
+    ("settings.voice.voice_release_suppress_seconds",  0.0,  2.0,  False),
+    ("settings.voice.min_recording_seconds",           0.05, 5.0,  False),
+    ("settings.voice.max_recording_seconds",           1.0,  120.0, False),
+    ("settings.voice.min_rms_energy",                  0.0,  0.20, False),
     ("settings.mouse_control.ema_alpha",               0.05, 1.0,  False),
     ("settings.mouse_control.drag_ema_alpha",          0.05, 1.0,  False),
     ("settings.mouse_control.deadzone_px",             0.0,  50.0, False),
@@ -65,10 +79,21 @@ _INT_RULES: list[tuple[str, int, int, bool]] = [
     ("settings.capture_height",               120, 2160, False),
     ("settings.capture_fps",                  1,  120,  False),
     ("settings.control.two_hand_settle_frames",0,  30,   False),
+    ("settings.voice.face_detect_every_n_frames", 1, 15, False),
+    ("settings.voice.sample_rate",            8000, 48000, False),
+    ("settings.voice.cpu_threads",            1,    32,    False),
 ]
 
 _BOOL_KEYS = frozenset({
     "settings.show_overlay",
+    "settings.logging.gesture_csv_enabled",
+    "settings.voice.enabled",
+    "settings.voice.remove_fillers",
+    "settings.voice.spoken_punctuation",
+    "settings.voice.voice_commands_enabled",
+    "settings.voice.capitalize_sentences",
+    "settings.voice.trailing_space",
+    "settings.voice.use_clipboard",
     "settings.control.two_hand_enabled",
     "settings.mouse_control.reverse_horizontal_motion",
     "settings.mouse_control.reverse_vertical_motion",

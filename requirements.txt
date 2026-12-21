@@ -15,6 +15,12 @@ comtypes>=1.2.0
 pywin32>=306
 psutil>=5.9.0
 
+# Voice recognition (push-to-talk mouth-pinch dictation)
+sounddevice>=0.4.6
+faster-whisper>=1.0.0
+numpy<2
+pyperclip>=1.8.0
+
 # Optional: system tray icon (nice-to-have)
 # pystray>=0.19.0
 # Pillow>=10.0.0

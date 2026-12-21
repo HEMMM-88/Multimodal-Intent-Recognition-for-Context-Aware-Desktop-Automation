@@ -42,6 +42,39 @@ settings:
   logging:
     gesture_csv_enabled: true
 
+  # ── Voice dictation (hold thumb+index pinch near mouth = push-to-talk) ─
+  # Uses MediaPipe FaceMesh to track the mouth region and faster-whisper
+  # (offline/local) to transcribe speech, clean it with lightweight NLP,
+  # and type the result into whichever text box currently has focus.
+  voice:
+    enabled: true
+    backend: "auto"                        # "auto" | "faster_whisper" | "speech_recognition"
+    model_size: "tiny.en"                  # "tiny.en" (fastest ~0.3s) | "base.en" | "small.en"
+    language: "en"                         # "en" or "auto"
+    sample_rate: 16000
+    cpu_threads: 6                         # parallel CPU threads for faster-whisper
+
+    # Mouth-pinch geometry & timing
+    mouth_pinch_ratio: 0.50                # thumb-index dist / palm_span to count as pinched
+    mouth_proximity_ratio: 1.6             # pinch-to-mouth dist / mouth_width
+    mouth_cache_seconds: 2.0               # keep mouth position when hand covers lips
+    face_detect_every_n_frames: 2          # throttle FaceMesh to protect webcam FPS
+    mouth_pinch_hold_seconds: 0.12         # brief hold before mic opens (avoids face brushes)
+    mouth_pinch_release_grace_seconds: 0.12 # snappy release while tolerating 1 dropped frame
+    voice_retrigger_cooldown_seconds: 0.55 # prevents auto-restarting while lowering your hand
+    voice_release_suppress_seconds: 0.30   # prevents accidental volume/click while lowering hand
+
+    # Audio & NLP tuning
+    min_recording_seconds: 0.20
+    max_recording_seconds: 20.0
+    min_rms_energy: 0.0025
+    remove_fillers: true                   # trim standalone "um", "uh", "er", "hmm"
+    spoken_punctuation: true               # "comma" -> ",", "question mark" -> "?", "new line"
+    voice_commands_enabled: true           # "search", "...and search", "send message", "clear box"
+    capitalize_sentences: true
+    trailing_space: false
+    use_clipboard: true                    # Ctrl+V paste (Unicode-safe, restores prior clipboard)
+
   # Gesture stability and debounce controls
   control:
     gesture_confidence_threshold: 0.38   # relaxed further for long-range small hands
@@ -72,24 +105,26 @@ settings:
     # Two-hand combo gestures
     two_hand_enabled: true
     primary_hand: "Right"        # this hand drives the cursor + all single-hand gestures
-    swap_handedness: false       # FIX-7: handedness is now resolved by wrist X position so
-                                  # this is rarely needed. Only set true if position-based
-                                  # assignment still comes out backwards for your setup.
+    swap_handedness: false       # Handedness uses wrist X position when 2 hands are visible;
+                                  # only set true if single-hand assignment is backwards.
     combo_debounce_seconds: 0.35
 
-    # FIX-1: How long the modifier hand must be held before combos / swipes
-    # activate. Prevents a casually resting second hand from triggering things.
+    # How long the modifier hand must be held before combos / swipes activate.
     modifier_entry_seconds: 0.20
 
-    # FIX-8: Both hands must be visible for this many consecutive frames before
-    # two-hand swipe detection starts. Prevents accidental swipes as hands
-    # enter or leave the camera frame.
+    # Brief grace period when the modifier hand drops for a frame or two
+    # (prevents resetting modifier_entry_seconds and settle count at low FPS).
+    modifier_lost_grace_seconds: 0.15
+
+    # Both hands must be visible for this many consecutive frames before
+    # two-hand swipe detection starts.
     two_hand_settle_frames: 4
 
-    # Two-hand swipe (both hands open_palm, moving together) => window/tab switch
-    two_hand_swipe_threshold: 0.09        # per-hand horizontal motion required (normalized 0-1)
+    # Two-hand swipe (both hands open_palm, moving together over a short window)
+    two_hand_swipe_threshold: 0.09               # per-hand horizontal travel over window (normalized 0-1)
+    two_hand_swipe_window_seconds: 0.45          # sliding window length for multi-frame swipe detection
     two_hand_swipe_debounce_seconds: 0.6
-    two_hand_swipe_vertical_threshold: 0.09   # per-hand vertical motion required (normalized 0-1)
+    two_hand_swipe_vertical_threshold: 0.09      # per-hand vertical travel over window (normalized 0-1)
     two_hand_swipe_vertical_debounce_seconds: 0.55
     default_scroll_scale: 1000.0
 
@@ -155,38 +190,18 @@ apps:
       - "ConEmu"
       - "WSL"
 
-# Two-hand combo rules — a held pose on the *modifier* hand (the non-primary
-# hand, see settings.control.primary_hand) changes what a *primary*-hand
-# discrete gesture does. Only fire-once gestures can be combo targets today:
-# two_finger_tap, thumbs_up, thumbs_down. Continuous gestures (open_palm
-# cursor, three_fingers_up scroll, pinch/pointing click-drag) and the
-# closed_fist pause toggle are deliberately never combo targets — pause must
-# stay a reliable single-hand safety gesture, and continuous control isn't a
-# good fit for combo semantics.
-#
-# Structure: context -> modifier_gesture -> primary_gesture -> {intent, action, label}
-# Falls back the same way context_rules does: unmatched context -> "default",
-# unmatched combo -> no combo (the normal single-hand action for that gesture runs).
-# Two-hand combo rules — raise your OTHER hand (any pose, no specific shape
-# needed) while your primary hand does thumbs_up/thumbs_down, and it means
-# Redo/Undo instead of volume. That's the whole rule: second hand up = shortcuts.
+  desktop:
+    window_titles:
+      - "Program Manager"
+      - "Windows Shell Experience Host"
+
+# Two-hand combo rules — raise your non-primary (modifier) hand (any pose)
+# while your primary hand performs thumbs_up/thumbs_down to trigger
+# fullscreen/minimize instead of volume. In video_player, fullscreen uses "f"
+# rather than "f11" so the video player itself enters fullscreen.
 #
 # Structure: context -> primary_gesture -> {intent, action, label}
-# Falls back the same way context_rules does: unmatched context -> "default",
-# unmatched gesture -> no combo (the normal single-hand action for that
-# gesture runs instead, e.g. thumbs_up alone still means volume up).
-# Two-hand combo rules — raise your OTHER hand (any pose, no specific shape
-# needed) while your primary hand does thumbs_up/thumbs_down, and it means
-# fullscreen/minimize instead of volume. Same rule everywhere: up = go
-# bigger, down = go smaller. The "bigger" action's exact key differs by
-# context (F11 fullscreens a browser/app window; a video player's own player
-# usually binds fullscreen to plain "f" instead, and F11 would just
-# fullscreen the browser tab around the video rather than the video itself).
-#
-# Structure: context -> primary_gesture -> {intent, action, label}
-# Falls back the same way context_rules does: unmatched context -> "default",
-# unmatched gesture -> no combo (the normal single-hand action runs instead,
-# e.g. thumbs_up alone still means volume up).
+# Unmatched contexts fall back to "default".
 combo_rules:
   default:
     thumbs_up:
@@ -285,3 +300,8 @@ context_rules:
       intent: right_click
       action: right_click
       label: "PASTE"   # cmd.exe/PowerShell paste-on-right-click by default
+
+  desktop:
+    two_hand_swipe:
+      intent: virtual_desktop_switch
+      label: "DESKTOP_SWITCH"

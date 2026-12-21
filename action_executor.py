@@ -162,6 +162,9 @@ def execute_action(action: str):
             case "slide_prev":       pyautogui.press("left")
             case "screenshot":       _take_screenshot()
             case "show_desktop":     pyautogui.hotkey("win", "d")
+            case "clear_box":
+                pyautogui.hotkey("ctrl", "a")
+                pyautogui.press("backspace")
             case _ if action.startswith("key:"): _press_key(action[4:])
             case _: logger.warning("Unknown action: %s", action)
     except Exception as e:

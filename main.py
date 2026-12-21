@@ -12,6 +12,7 @@ Gestures:
 """
 
 import argparse
+from collections import deque
 import logging
 import sys
 import time
@@ -34,6 +35,8 @@ from intent_classifier import (
 )
 from config_validator import validate_and_report
 from gesture_logger import GestureLogger
+from mouth_detector import MouthTracker
+from voice_input import VoiceDictationController, VoiceNLPProcessor
 
 try:
     import pyautogui
@@ -55,8 +58,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-mp_hands        = mp.solutions.hands
-mp_drawing      = mp.solutions.drawing_utils
+mp_hands          = mp.solutions.hands
+mp_face_mesh      = mp.solutions.face_mesh
+mp_drawing        = mp.solutions.drawing_utils
 mp_drawing_styles = mp.solutions.drawing_styles
 
 COLORS = {
@@ -92,7 +96,83 @@ _CONTEXT_FALLBACK_TOKENS = {
     "code_editor":     ("vscode", "visual studio", "code", "pycharm", "intellij", "sublime", "notepad++"),
     "document_editor": ("word", "winword", "notepad", "wordpad", "acrobat", "foxit", "pdf", "libreoffice writer"),
     "terminal":        ("cmd.exe", "powershell", "windows terminal", "wt.exe", "conemu", "bash", "wsl"),
+    "desktop":         ("program manager", "windows shell experience host"),
 }
+
+
+class TwoHandSwipeTracker:
+    """
+    Tracks paired palm positions over a short sliding time window so two-hand
+    swipes fire reliably across multiple frames instead of requiring a huge
+    single-frame jump.
+    """
+
+    def __init__(
+        self,
+        horiz_threshold: float = 0.09,
+        vert_threshold: float = 0.09,
+        window_seconds: float = 0.45,
+        axis_dominance: float = 1.15,
+    ):
+        self.horiz_threshold = horiz_threshold
+        self.vert_threshold = vert_threshold
+        self.window_seconds = window_seconds
+        self.axis_dominance = axis_dominance
+        self._history: deque[tuple[float, float, float, float, float]] = deque()
+
+    def reset(self) -> None:
+        self._history.clear()
+
+    def update(
+        self,
+        now: float,
+        primary_xy: tuple[float, float],
+        modifier_xy: tuple[float, float],
+    ) -> str | None:
+        """
+        Record current palm centers and return one of:
+        'right', 'left', 'up', 'down', or None.
+        Clears history when a swipe is detected so follow-through won't double-fire.
+        """
+        px, py = primary_xy
+        mx, my = modifier_xy
+        self._history.append((now, px, py, mx, my))
+
+        cutoff = now - self.window_seconds
+        while self._history and self._history[0][0] < cutoff:
+            self._history.popleft()
+
+        if len(self._history) < 2:
+            return None
+
+        _, ref_px, ref_py, ref_mx, ref_my = self._history[0]
+        dx_p = px - ref_px
+        dx_m = mx - ref_mx
+        dy_p = py - ref_py
+        dy_m = my - ref_my
+
+        horiz_mag = abs(dx_p) + abs(dx_m)
+        vert_mag = abs(dy_p) + abs(dy_m)
+
+        if (
+            abs(dx_p) >= self.horiz_threshold
+            and abs(dx_m) >= self.horiz_threshold
+            and (dx_p > 0) == (dx_m > 0)
+            and horiz_mag >= vert_mag * self.axis_dominance
+        ):
+            self.reset()
+            return "right" if dx_p > 0 else "left"
+
+        if (
+            abs(dy_p) >= self.vert_threshold
+            and abs(dy_m) >= self.vert_threshold
+            and (dy_p > 0) == (dy_m > 0)
+            and vert_mag >= horiz_mag * self.axis_dominance
+        ):
+            self.reset()
+            return "up" if dy_p < 0 else "down"
+
+        return None
 
 
 def load_config(config_path: str) -> dict:
@@ -113,13 +193,22 @@ def _debounced(name: str, clock: dict[str, float], interval: float, now: float) 
 
 
 def _classify_context(app_key: str | None, title: str, proc: str) -> str:
+    title_lower = title.strip().lower()
+    proc_lower  = proc.strip().lower()
     # YouTube in a browser tab — title contains "YouTube" but app_key is "browser".
     # Check this first so it lands in video_player, not browser.
-    if "youtube" in title.lower():
+    if "youtube" in title_lower:
         return "video_player"
+    # Windows Desktop reports Program Manager, empty title on explorer.exe, or shell host.
+    if (
+        title_lower in {"program manager", "windows shell experience host", "desktop"}
+        or (proc_lower == "explorer.exe" and title_lower == "")
+        or app_key == "desktop"
+    ):
+        return "desktop"
     if app_key in _CONTEXT_FALLBACK_TOKENS:
         return app_key
-    text = f"{title} {proc}".lower()
+    text = f"{title_lower} {proc_lower}"
     for context, tokens in _CONTEXT_FALLBACK_TOKENS.items():
         if any(t in text for t in tokens):
             return context
@@ -167,6 +256,8 @@ def draw_overlay(
     modifier_gesture: str = "none",
     modifier_active: bool = False,
     combo_ready: bool = False,
+    voice_status: str = "",
+    voice_recording: bool = False,
 ):
     h, _ = frame.shape[:2]
     overlay = frame.copy()
@@ -192,6 +283,9 @@ def draw_overlay(
         else:
             put(f"Modifier: {modifier_gesture} (holding...)", COLORS["white"], 0.50)
     put(f"Action: {action_label}", COLORS["yellow"])
+    if voice_status:
+        v_color = COLORS["red"] if voice_recording else COLORS["orange"] if "TRANSCRIB" in voice_status or "ARMING" in voice_status else COLORS["green"]
+        put(f"Mic: {voice_status}", v_color, 0.54, 2 if voice_recording else 1)
     put(f"Scroll: {'ON' if scroll_mode else 'OFF'}")
     put(f"{'PAUSED' if paused else 'ACTIVE'}", COLORS["red"] if paused else COLORS["green"])
     put(f"FPS: {fps:.1f}", COLORS["white"])
@@ -283,10 +377,12 @@ def run(config_path: str, no_overlay: bool = False, skip_validation: bool = Fals
     combo_debounce_seconds = float(control.get("combo_debounce_seconds", 0.35))
 
     two_hand_swipe_threshold          = float(control.get("two_hand_swipe_threshold", 0.09))
+    two_hand_swipe_window             = float(control.get("two_hand_swipe_window_seconds", 0.45))
     two_hand_swipe_debounce           = float(control.get("two_hand_swipe_debounce_seconds", 0.6))
     two_hand_swipe_vertical_threshold = float(control.get("two_hand_swipe_vertical_threshold", 0.09))
     two_hand_swipe_vertical_debounce  = float(control.get("two_hand_swipe_vertical_debounce_seconds", 0.6))
     modifier_entry_seconds            = float(control.get("modifier_entry_seconds", 0.20))
+    modifier_lost_grace_seconds       = float(control.get("modifier_lost_grace_seconds", 0.15))
     two_hand_settle_frames            = int(control.get("two_hand_settle_frames", 4))
 
     logger.info("Starting | config=%s camera=%s", config_path, camera_idx)
@@ -324,6 +420,56 @@ def run(config_path: str, no_overlay: bool = False, skip_validation: bool = Fals
         enabled=bool(log_cfg.get("gesture_csv_enabled", True)),
     )
 
+    voice_cfg = settings.get("voice", {})
+    voice_enabled = bool(voice_cfg.get("enabled", True))
+    mouth_pinch_hold_s = float(voice_cfg.get("mouth_pinch_hold_seconds", 0.12))
+    mouth_pinch_release_grace_s = float(voice_cfg.get("mouth_pinch_release_grace_seconds", 0.12))
+    voice_retrigger_cooldown_s = float(voice_cfg.get("voice_retrigger_cooldown_seconds", 0.55))
+    voice_release_suppress_s = float(voice_cfg.get("voice_release_suppress_seconds", 0.30))
+    face_mesh = None
+    mouth_tracker = None
+    voice_ctrl = None
+    if voice_enabled:
+        mouth_tracker = MouthTracker(
+            cache_seconds=float(voice_cfg.get("mouth_cache_seconds", 2.0)),
+            detect_every_n_frames=int(voice_cfg.get("face_detect_every_n_frames", 2)),
+            pinch_ratio=float(voice_cfg.get("mouth_pinch_ratio", 0.50)),
+            proximity_ratio=float(voice_cfg.get("mouth_proximity_ratio", 1.6)),
+        )
+        voice_nlp = VoiceNLPProcessor(
+            remove_fillers=bool(voice_cfg.get("remove_fillers", True)),
+            spoken_punctuation=bool(voice_cfg.get("spoken_punctuation", True)),
+            voice_commands_enabled=bool(voice_cfg.get("voice_commands_enabled", True)),
+            capitalize_sentences=bool(voice_cfg.get("capitalize_sentences", True)),
+            trailing_space=bool(voice_cfg.get("trailing_space", False)),
+        )
+        voice_ctrl = VoiceDictationController(
+            backend=str(voice_cfg.get("backend", "auto")),
+            model_size=str(voice_cfg.get("model_size", "tiny.en")),
+            language=str(voice_cfg.get("language", "en")),
+            sample_rate=int(voice_cfg.get("sample_rate", 16000)),
+            min_recording_seconds=float(voice_cfg.get("min_recording_seconds", 0.20)),
+            max_recording_seconds=float(voice_cfg.get("max_recording_seconds", 20.0)),
+            min_rms_energy=float(voice_cfg.get("min_rms_energy", 0.0025)),
+            cpu_threads=int(voice_cfg.get("cpu_threads", 6)),
+            use_clipboard=bool(voice_cfg.get("use_clipboard", True)),
+            nlp_processor=voice_nlp,
+            on_command=lambda action, name: execute_action(action),
+        )
+        if voice_ctrl.available:
+            face_mesh = mp_face_mesh.FaceMesh(
+                static_image_mode=False,
+                max_num_faces=1,
+                refine_landmarks=False,
+                min_detection_confidence=0.5,
+                min_tracking_confidence=0.5,
+            )
+            voice_ctrl.preload_model_async()
+            logger.info("Voice dictation enabled (hold thumb+index pinch near mouth to speak).")
+        else:
+            voice_enabled = False
+            logger.warning("Voice dictation disabled — mic or STT backend unavailable.")
+
     if startup_delay > 0:
         logger.info("Starting in %.1fs...", startup_delay)
         time.sleep(startup_delay)
@@ -354,10 +500,21 @@ def run(config_path: str, no_overlay: bool = False, skip_validation: bool = Fals
     raw_gesture_since = time.time()
 
     modifier_first_seen: float | None     = None
+    modifier_last_seen: float              = 0.0
     modifier_active                        = False
-    both_swipe_prev_x: tuple | None        = None
-    both_swipe_prev_y: tuple | None        = None
+    last_modifier_gesture                  = "none"
+    two_hand_fist_cooldown_until           = 0.0
     both_hands_settle_count                = 0
+    mouth_pinch_since: float | None        = None
+    mouth_pinch_last_seen: float           = 0.0
+    mouth_pinch_active                     = False
+    voice_cooldown_until: float            = 0.0
+    voice_suppress_until: float            = 0.0
+    swipe_tracker = TwoHandSwipeTracker(
+        horiz_threshold=two_hand_swipe_threshold,
+        vert_threshold=two_hand_swipe_vertical_threshold,
+        window_seconds=two_hand_swipe_window,
+    )
 
     app_name         = "Unknown"
     app_context      = "default"
@@ -391,6 +548,73 @@ def run(config_path: str, no_overlay: bool = False, skip_validation: bool = Fals
             rgb     = cv2.cvtColor(detect_frame, cv2.COLOR_BGR2RGB)
             results = hands.process(rgb)
             now     = time.time()
+
+            # Mouth tracking & push-to-talk pinch-near-mouth trigger.
+            voice_suppress_gestures = False
+            mouth_region = None
+            voice_status_label = ""
+            if voice_enabled and face_mesh is not None and mouth_tracker is not None and voice_ctrl is not None:
+                if mouth_tracker.should_run_face_mesh():
+                    small_rgb = cv2.resize(rgb, (640, 360), interpolation=cv2.INTER_AREA)
+                    face_res = face_mesh.process(small_rgb)
+                    flm = face_res.multi_face_landmarks[0].landmark if face_res.multi_face_landmarks else None
+                    mouth_region = mouth_tracker.update_from_landmarks(flm, now)
+                else:
+                    mouth_region = mouth_tracker.get_mouth(now)
+
+                all_hand_lms = [h.landmark for h in (results.multi_hand_landmarks or [])]
+                pinch_near_mouth, _, _, mouth_region = mouth_tracker.check_hands(all_hand_lms, now)
+
+                if pinch_near_mouth:
+                    if now >= voice_cooldown_until:
+                        if mouth_pinch_since is None:
+                            mouth_pinch_since = now
+                        mouth_pinch_last_seen = now
+                        if not mouth_pinch_active and (now - mouth_pinch_since) >= mouth_pinch_hold_s:
+                            if not paused and voice_ctrl.start_recording():
+                                mouth_pinch_active = True
+                                display_action = "MIC LISTENING"
+                elif mouth_pinch_active:
+                    if (now - mouth_pinch_last_seen) >= mouth_pinch_release_grace_s:
+                        mouth_pinch_active = False
+                        mouth_pinch_since = None
+                        voice_cooldown_until = now + voice_retrigger_cooldown_s
+                        voice_suppress_until = now + voice_release_suppress_s
+                        voice_ctrl.stop_and_transcribe()
+                else:
+                    mouth_pinch_since = None
+
+                voice_ctrl.check_max_duration()
+                if mouth_pinch_active and not voice_ctrl.is_recording:
+                    # Max duration stopped the recording automatically.
+                    mouth_pinch_active = False
+                    mouth_pinch_since = None
+                    voice_cooldown_until = now + voice_retrigger_cooldown_s
+                    voice_suppress_until = now + voice_release_suppress_s
+
+                voice_suppress_gestures = (
+                    mouth_pinch_active
+                    or voice_ctrl.is_recording
+                    or now < voice_suppress_until
+                    or (mouth_pinch_since is not None and (now - mouth_pinch_since) >= 0.05)
+                )
+                if mouth_pinch_since is not None and not voice_ctrl.is_recording and not voice_ctrl.is_transcribing:
+                    voice_status_label = "ARMING..."
+                else:
+                    voice_status_label = voice_ctrl.status
+
+                if show_overlay and mouth_region is not None:
+                    fh, fw = frame.shape[:2]
+                    mcx = int(mouth_region.center_x * fw)
+                    mcy = int(mouth_region.center_y * fh)
+                    rx = max(16, int(mouth_region.width * mouth_tracker.proximity_ratio * fw))
+                    ry = max(16, int(mouth_region.width * mouth_tracker.proximity_ratio * fh))
+                    ring_color = (
+                        COLORS["red"] if voice_ctrl.is_recording
+                        else COLORS["orange"] if mouth_pinch_since is not None
+                        else (90, 180, 90)
+                    )
+                    cv2.ellipse(frame, (mcx, mcy), (rx, ry), 0, 0, 360, ring_color, 2 if voice_ctrl.is_recording else 1, cv2.LINE_AA)
 
             if now - last_app_refresh >= app_refresh_seconds:
                 title, proc  = get_active_window_info()
@@ -442,39 +666,58 @@ def run(config_path: str, no_overlay: bool = False, skip_validation: bool = Fals
 
                 if modifier_hand_lm is not None:
                     mg, mc, mod_details = detect_gesture(modifier_hand_lm.landmark, return_details=True)
-                    if mc >= conf_threshold * 0.8 and float(mod_details.get("palm_span", 0)) >= min_palm_span * 0.8:
+                    mod_palm_span = float(mod_details.get("palm_span", 0.0))
+                    mod_size_conf = float(mod_details.get("size_conf", 1.0))
+                    if (
+                        mc >= conf_threshold * max(0.50, mod_size_conf) * 0.8
+                        and mod_palm_span >= min_palm_span * 0.8
+                    ):
                         modifier_gesture = mg
+                        last_modifier_gesture = mg
                         ctr = mod_details.get("palm_center")
                         if ctr:
                             modifier_palm_x = ctr[0]
                             modifier_palm_y = ctr[1]
                     if modifier_first_seen is None:
                         modifier_first_seen = now
+                    modifier_last_seen = now
                     modifier_active = (now - modifier_first_seen) >= modifier_entry_seconds
                 else:
-                    modifier_first_seen = None
-                    modifier_active     = False
-                    mod_details         = {}
+                    if modifier_first_seen is not None and (now - modifier_last_seen) <= modifier_lost_grace_seconds:
+                        # Tolerate brief single-frame tracking dropouts at low FPS.
+                        modifier_gesture = last_modifier_gesture
+                    else:
+                        modifier_first_seen = None
+                        modifier_active     = False
+                        last_modifier_gesture = "none"
+                        mod_details         = {}
 
                 if primary_hand_lm is None:
                     results.multi_hand_landmarks = None
             else:
-                modifier_first_seen = None
-                modifier_active     = False
+                if modifier_first_seen is not None and (now - modifier_last_seen) <= modifier_lost_grace_seconds:
+                    modifier_gesture = last_modifier_gesture
+                else:
+                    modifier_first_seen = None
+                    modifier_active     = False
+                    last_modifier_gesture = "none"
 
             both_hands_present = (
                 primary_hand_lm is not None
                 and modifier_hand_lm is not None
                 and modifier_active
             )
-            both_hands_settle_count = (
-                min(both_hands_settle_count + 1, two_hand_settle_frames + 1)
-                if both_hands_present else 0
+            modifier_in_grace = (
+                modifier_first_seen is not None
+                and (now - modifier_last_seen) <= modifier_lost_grace_seconds
+                and modifier_active
             )
-            swipe_gate_open = both_hands_settle_count >= two_hand_settle_frames
-            if not swipe_gate_open:
-                both_swipe_prev_x = None
-                both_swipe_prev_y = None
+            if both_hands_present:
+                both_hands_settle_count = min(both_hands_settle_count + 1, two_hand_settle_frames + 1)
+            elif not modifier_in_grace:
+                both_hands_settle_count = 0
+                swipe_tracker.reset()
+            swipe_gate_open = both_hands_present and both_hands_settle_count >= two_hand_settle_frames
 
             if results.multi_hand_landmarks and primary_hand_lm is not None:
                 landmarks = primary_hand_lm.landmark
@@ -500,20 +743,26 @@ def run(config_path: str, no_overlay: bool = False, skip_validation: bool = Fals
                 combo_ready = modifier_active and gesture in _COMBO_ELIGIBLE
 
                 # Two-hand closed_fist must be checked BEFORE the single-hand
-                # pause toggle so it doesn't get swallowed. Only fires when
-                # modifier is active (held long enough).
-                two_hand_fist_fired = False
-                if (two_hand_enabled and modifier_active
-                        and gesture == "closed_fist" and modifier_gesture == "closed_fist"
-                        and _debounced("two_hand_fist", debounce_clock, 1.5, now)):
-                    fi = classify_intent("two_hand_closed_fist", app_context)
-                    if fi.action:
-                        execute_action(fi.action)
-                        display_action = fi.label
-                        two_hand_fist_fired = True
+                # pause toggle so holding both fists never falls through into PAUSED.
+                two_hand_fist_held = (
+                    two_hand_enabled
+                    and not voice_suppress_gestures
+                    and modifier_active
+                    and gesture == "closed_fist"
+                    and modifier_gesture == "closed_fist"
+                )
+                if two_hand_fist_held:
+                    two_hand_fist_cooldown_until = now + 1.0
+                    if _debounced("two_hand_fist", debounce_clock, 1.5, now):
+                        fi = classify_intent("two_hand_closed_fist", app_context)
+                        if fi.action:
+                            execute_action(fi.action)
+                            display_action = fi.label
 
-                # Single-hand pause toggle — skip if two-hand fist already fired.
-                if (not two_hand_fist_fired
+                # Single-hand pause toggle — suppressed during two-hand fist and its release cooldown.
+                if (not two_hand_fist_held
+                        and not voice_suppress_gestures
+                        and now >= two_hand_fist_cooldown_until
                         and gesture == "closed_fist"
                         and _debounced("pause_toggle", debounce_clock, pause_toggle_debounce, now)):
                     paused = not paused
@@ -534,18 +783,32 @@ def run(config_path: str, no_overlay: bool = False, skip_validation: bool = Fals
                     pinch_last_seen   = 0.0
                     lost_hand_since   = None
 
-                if not paused:
+                if not paused and not voice_suppress_gestures:
                     pointer_norm = details.get("index_tip")
                     palm_center  = details.get("palm_center")
 
                     two_hand_open_palm_active = (
-                        swipe_gate_open
+                        two_hand_enabled
+                        and swipe_gate_open
                         and gesture == "open_palm"
                         and modifier_gesture == "open_palm"
                         and modifier_palm_x is not None
+                        and modifier_palm_y is not None
+                    )
+                    two_hand_screenshot_active = (
+                        two_hand_enabled
+                        and modifier_active
+                        and gesture == "open_palm"
+                        and modifier_gesture == "three_fingers_up"
+                    )
+                    two_hand_pointing_active = (
+                        two_hand_enabled
+                        and modifier_active
+                        and gesture == "pointing_up"
+                        and modifier_gesture == "pointing_up"
                     )
 
-                    if gesture == "open_palm" and pointer_norm and not two_hand_open_palm_active:
+                    if gesture == "open_palm" and pointer_norm and not two_hand_open_palm_active and not two_hand_screenshot_active:
                         ema_pos = _move_cursor_ema(pointer_norm, screen_size, ema_pos,
                                                    ema_alpha, mouse_deadzone,
                                                    reverse_horizontal, reverse_vertical)
@@ -565,63 +828,51 @@ def run(config_path: str, no_overlay: bool = False, skip_validation: bool = Fals
                     else:
                         open_palm_prev_x = None
 
-                    if (two_hand_enabled and swipe_gate_open
-                            and gesture == "open_palm" and modifier_gesture == "open_palm"
-                            and modifier_palm_x is not None and palm_center is not None):
-                        if both_swipe_prev_x is not None:
-                            dx_p = palm_center[0] - both_swipe_prev_x[0]
-                            dx_m = modifier_palm_x - both_swipe_prev_x[1]
-                            if (abs(dx_p) >= two_hand_swipe_threshold
-                                    and abs(dx_m) >= two_hand_swipe_threshold
-                                    and (dx_p > 0) == (dx_m > 0)):
-                                dk = "two_hand_swipe_right" if dx_p > 0 else "two_hand_swipe_left"
-                                if _debounced(dk, debounce_clock, two_hand_swipe_debounce, now):
-                                    si = classify_intent("two_hand_swipe", app_context)
-                                    if si.name in TWO_HAND_SWIPE_ACTIONS:
-                                        fwd, bk, fl, bl = TWO_HAND_SWIPE_ACTIONS[si.name]
-                                        execute_action(fwd if dx_p > 0 else bk)
-                                        display_action = fl if dx_p > 0 else bl
-                        both_swipe_prev_x = (palm_center[0], modifier_palm_x)
-                    elif not both_hands_present:
-                        both_swipe_prev_x = None
+                    if two_hand_open_palm_active and palm_center is not None:
+                        swipe_dir = swipe_tracker.update(
+                            now,
+                            palm_center,
+                            (modifier_palm_x, modifier_palm_y),
+                        )
+                        if swipe_dir in ("right", "left"):
+                            dk = f"two_hand_swipe_{swipe_dir}"
+                            if _debounced(dk, debounce_clock, two_hand_swipe_debounce, now):
+                                si = classify_intent("two_hand_swipe", app_context)
+                                if si.name in TWO_HAND_SWIPE_ACTIONS:
+                                    fwd, bk, fl, bl = TWO_HAND_SWIPE_ACTIONS[si.name]
+                                    execute_action(fwd if swipe_dir == "right" else bk)
+                                    display_action = fl if swipe_dir == "right" else bl
+                        elif swipe_dir in ("up", "down"):
+                            vk = f"two_hand_swipe_v_{swipe_dir}"
+                            if _debounced(vk, debounce_clock, two_hand_swipe_vertical_debounce, now):
+                                vi = classify_intent("two_hand_swipe_vertical", app_context)
+                                if vi.name in TWO_HAND_SWIPE_VERTICAL_ACTIONS:
+                                    ua, da, ul, dl = TWO_HAND_SWIPE_VERTICAL_ACTIONS[vi.name]
+                                    execute_action(ua if swipe_dir == "up" else da)
+                                    display_action = ul if swipe_dir == "up" else dl
+                    elif not modifier_in_grace:
+                        swipe_tracker.reset()
 
-                    if (two_hand_enabled and swipe_gate_open
-                            and gesture == "open_palm" and modifier_gesture == "open_palm"
-                            and modifier_palm_y is not None and palm_center is not None):
-                        if both_swipe_prev_y is not None:
-                            dy_p    = palm_center[1] - both_swipe_prev_y[0]
-                            dy_m    = modifier_palm_y - both_swipe_prev_y[1]
-                            hdx     = abs(palm_center[0] - both_swipe_prev_x[0]) if both_swipe_prev_x else 0.0
-                            if (abs(dy_p) >= two_hand_swipe_vertical_threshold
-                                    and abs(dy_m) >= two_hand_swipe_vertical_threshold
-                                    and (dy_p > 0) == (dy_m > 0)
-                                    and abs(dy_p) > hdx * 1.2):
-                                vk = "two_hand_swipe_v_up" if dy_p < 0 else "two_hand_swipe_v_down"
-                                if _debounced(vk, debounce_clock, two_hand_swipe_vertical_debounce, now):
-                                    vi = classify_intent("two_hand_swipe_vertical", app_context)
-                                    if vi.name in TWO_HAND_SWIPE_VERTICAL_ACTIONS:
-                                        ua, da, ul, dl = TWO_HAND_SWIPE_VERTICAL_ACTIONS[vi.name]
-                                        execute_action(ua if dy_p < 0 else da)
-                                        display_action = ul if dy_p < 0 else dl
-                        both_swipe_prev_y = (palm_center[1], modifier_palm_y)
-                    elif not both_hands_present:
-                        both_swipe_prev_y = None
+                    if two_hand_pointing_active:
+                        if dragging:
+                            pyautogui.mouseUp()
+                            dragging = False
+                        pinch_start = None
+                        pinch_armed_click = False
+                        pinch_swipe_done = False
+                        pinch_start_x = None
+                        if _debounced("two_hand_pointing", debounce_clock, 1.2, now):
+                            ni = classify_intent("two_hand_pointing_up", app_context)
+                            if ni.action:
+                                execute_action(ni.action)
+                                display_action = ni.label
 
-                    if (two_hand_enabled and modifier_active
-                            and gesture == "pointing_up" and modifier_gesture == "pointing_up"
-                            and _debounced("two_hand_pointing", debounce_clock, 1.2, now)):
-                        ni = classify_intent("two_hand_pointing_up", app_context)
-                        if ni.action:
-                            execute_action(ni.action)
-                            display_action = ni.label
-
-                    if (two_hand_enabled and modifier_active
-                            and gesture == "open_palm" and modifier_gesture == "three_fingers_up"
+                    if (two_hand_screenshot_active
                             and _debounced("two_hand_screenshot", debounce_clock, 1.5, now)):
                         execute_action("screenshot")
                         display_action = "SCREENSHOT (2H)"
 
-                    if gesture == primary_click_gesture and pointer_norm:
+                    if gesture == primary_click_gesture and pointer_norm and not two_hand_pointing_active:
                         pinch_last_seen = now
                         ema_pos = _move_cursor_ema(pointer_norm, screen_size, ema_pos,
                                                    drag_ema_alpha if dragging else ema_alpha,
@@ -728,17 +979,19 @@ def run(config_path: str, no_overlay: bool = False, skip_validation: bool = Fals
                             display_action = "SCROLL_OFF"
 
                     if gesture == "thumbs_up":
-                        if combo_intent and _debounced("tu_combo", debounce_clock, combo_debounce_seconds, now):
-                            execute_action(combo_intent.action)
-                            display_action = combo_intent.label
+                        if combo_intent is not None:
+                            if _debounced("tu_combo", debounce_clock, combo_debounce_seconds, now):
+                                execute_action(combo_intent.action)
+                                display_action = combo_intent.label
                         elif _debounced("thumbs_up", debounce_clock, volume_step_debounce, now):
                             ti = classify_intent("thumbs_up", app_context)
                             execute_action(ti.action)
                             display_action = ti.label
                     elif gesture == "thumbs_down":
-                        if combo_intent and _debounced("td_combo", debounce_clock, combo_debounce_seconds, now):
-                            execute_action(combo_intent.action)
-                            display_action = combo_intent.label
+                        if combo_intent is not None:
+                            if _debounced("td_combo", debounce_clock, combo_debounce_seconds, now):
+                                execute_action(combo_intent.action)
+                                display_action = combo_intent.label
                         elif _debounced("thumbs_down", debounce_clock, volume_step_debounce, now):
                             ti = classify_intent("thumbs_down", app_context)
                             execute_action(ti.action)
@@ -796,6 +1049,8 @@ def run(config_path: str, no_overlay: bool = False, skip_validation: bool = Fals
                     modifier_gesture=modifier_gesture,
                     modifier_active=modifier_active,
                     combo_ready=combo_ready,
+                    voice_status=voice_status_label,
+                    voice_recording=(voice_ctrl.is_recording if voice_ctrl else False),
                 )
                 if paused:
                     cv2.putText(frame, "PAUSED",
@@ -810,6 +1065,10 @@ def run(config_path: str, no_overlay: bool = False, skip_validation: bool = Fals
                     display_action = "PAUSED" if paused else "RESUMED"
 
     finally:
+        if voice_ctrl is not None:
+            voice_ctrl.close()
+        if face_mesh is not None:
+            face_mesh.close()
         cap.release()
         cv2.destroyAllWindows()
         hands.close()

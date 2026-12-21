@@ -57,6 +57,9 @@ RULES: dict[str, dict[str, tuple[str, str | None, str]]] = {
         "two_hand_swipe":           ("history_nav",     None,                "TERMINAL_HISTORY (2H)"),
         "two_hand_pointing_up":     ("new_terminal",    "key:ctrl+shift+t",  "NEW_TERMINAL (2H)"),
     },
+    "desktop": {
+        "two_hand_swipe":           ("virtual_desktop_switch", None, "DESKTOP_SWITCH"),
+    },
 }
 
 
